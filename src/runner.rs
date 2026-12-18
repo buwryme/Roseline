@@ -266,14 +266,16 @@ pub fn ensure(progress: &Progress) -> Result<String> {
 
 fn ensure_at(paths: &Paths, progress: &Progress) -> Result<String> {
     progress.stage("Checking for the latest Rosemary release");
-    match crate::github::latest_release() {
+    match latest_installable(paths) {
         Ok(release) => {
-            remember_latest(paths, &release.tag_name);
             let id = id_for(&release.tag_name);
-            if paths.runners().join(&id).join("bin/rosemary").is_file() {
-                return Ok(id);
-            }
-            install(&release, progress)
+            let id = if paths.runners().join(&id).join("bin/rosemary").is_file() {
+                id
+            } else {
+                install_at(paths, &release, progress)?
+            };
+            remember_latest(paths, &release.tag_name);
+            Ok(id)
         }
         Err(error) => {
             // a rate limit or an outage must not stop a launch; what is
@@ -292,6 +294,31 @@ fn ensure_at(paths: &Paths, progress: &Progress) -> Result<String> {
             }
         }
     }
+}
+
+fn latest_installable(paths: &Paths) -> Result<Release> {
+    let latest = crate::github::latest_release()?;
+    let id = id_for(&latest.tag_name);
+    if paths.runners().join(id).join("bin/rosemary").is_file() {
+        return Ok(latest);
+    }
+    match official_tool(&latest) {
+        Ok(_) => Ok(latest),
+        Err(unavailable) => installable_releases()?
+            .into_iter()
+            .next()
+            .ok_or(unavailable),
+    }
+}
+
+pub fn installable_releases() -> Result<Vec<Release>> {
+    crate::github::releases().map(available_releases)
+}
+
+fn available_releases(mut releases: Vec<Release>) -> Vec<Release> {
+    releases.retain(|release| official_tool(release).is_ok());
+    releases.sort_by_cached_key(|release| std::cmp::Reverse(version_key(&release.tag_name)));
+    releases
 }
 
 /// the cached latest tag when it is still installed, unless a newer official
@@ -358,17 +385,17 @@ pub fn ensure_tag(progress: &Progress, tag: &str) -> Result<String> {
 
 /// download, verify and unpack one release; older versions stay pinnable.
 pub fn install(release: &Release, progress: &Progress) -> Result<String> {
-    let paths = Paths::get();
+    install_at(&Paths::get(), release, progress)
+}
+
+fn install_at(paths: &Paths, release: &Release, progress: &Progress) -> Result<String> {
     let id = id_for(&release.tag_name);
     let dir = paths.runners().join(&id);
     if dir.join("bin/rosemary").is_file() {
         return Ok(id);
     }
 
-    let asset = match release.steam_tool() {
-        Some(asset) => asset,
-        None => emulated_tool(release)?,
-    };
+    let asset = official_tool(release)?;
     let expected = match asset.sha256() {
         Some(hash) => hash,
         None => {
@@ -418,8 +445,11 @@ pub fn install(release: &Release, progress: &Progress) -> Result<String> {
     Ok(id)
 }
 
-/// the x86_64 build, for an aarch64 host that runs it through muvm.
-fn emulated_tool(release: &Release) -> Result<&crate::github::Asset> {
+fn official_tool(release: &Release) -> Result<&crate::github::Asset> {
+    if let Some(asset) = release.steam_tool() {
+        return Ok(asset);
+    }
+
     let arch = std::env::consts::ARCH;
     let foreign = (arch == "aarch64")
         .then(|| release.steam_tool_for("x86_64"))
@@ -545,6 +575,39 @@ mod tests {
         let mut tags = ["v0.9.0", "v0.10.0", "v0.3.0"];
         tags.sort_by_key(|tag| version_key(tag));
         assert_eq!(tags, ["v0.3.0", "v0.9.0", "v0.10.0"]);
+    }
+
+    #[test]
+    fn unpublished_packages_are_skipped_until_the_archive_appears() {
+        let arch = std::env::consts::ARCH;
+        let release = |version: &str, published| {
+            let assets = if published {
+                vec![crate::github::Asset {
+                    name: format!("rosemary-steam-tool-{version}-{arch}.tar.zst"),
+                    browser_download_url: String::new(),
+                    digest: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            Release {
+                tag_name: format!("v{version}"),
+                name: None,
+                draft: false,
+                prerelease: false,
+                assets,
+            }
+        };
+
+        for (published, expected) in [(false, "v0.5.0"), (true, "v0.6.0")] {
+            let releases = available_releases(vec![
+                release("0.4.1", true),
+                release("0.6.0", published),
+                release("0.5.0", true),
+            ]);
+            assert_eq!(releases[0].tag_name, expected);
+            assert_eq!(releases.len(), if published { 3 } else { 2 });
+        }
     }
 
     fn temp_paths(tag: &str) -> (std::path::PathBuf, Paths) {

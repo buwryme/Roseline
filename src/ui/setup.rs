@@ -527,7 +527,7 @@ fn rosemary_group(
     // versions this machine lacks appear once GitHub answers.
     let (sender, receiver) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        let _ = sender.send_blocking(crate::github::releases().map(|list| {
+        let _ = sender.send_blocking(crate::runner::installable_releases().map(|list| {
             list.into_iter()
                 .map(|release| release.tag_name)
                 .collect::<Vec<_>>()
